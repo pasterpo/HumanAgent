@@ -1,0 +1,11 @@
+config.json
+.env
+.env.*
+skills/
+build/
+dist/
+__pycache__/
+*.py[cod]
+.venv/
+*.log
+*.tmp
