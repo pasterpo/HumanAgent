@@ -33,7 +33,9 @@ Review these editable files for stale advice. For a discovery to be saved, the m
 
 ## Diagnostics and development
 
-Run `./HumanAgent.exe --benchmark 8` for eight offline captures. Images stay in memory. The UIA timing excludes JPEG encoding, screen capture and model latency. Scans use the foreground window and primary taskbar only, with a five-level limit, cached properties, a 160-mark limit and a soft 155 ms traversal budget. A single slow Windows provider call can exceed the budget. A partial scan may omit elements. Keyboard navigation remains available for apps that expose few controls.
+Run `./HumanAgent.exe --benchmark 8` for eight offline captures. Images stay in memory. The UIA timing excludes JPEG encoding, screen capture and model latency. Scans use the foreground window and primary taskbar only, with a five-level limit, cached properties and at most 160 marks. The scanner processes returned controls even if a Windows provider takes longer than 155 ms. It allows up to an extra second to look for an interactive target when needed. Individual provider calls can take longer. A partial scan may omit elements.
+
+If you see `0 marks`, the model receives the screenshot and a request to use keyboard navigation. HumanAgent rejects unknown click IDs. If the model reports completion after typing and the original window has not been observed again, the mentor popup asks you to check the result. Always review the destination window before relying on a completion message.
 
 Build from this directory on x64 Windows with a Python installation that includes Tk. Tested with CPython 3.14.3.
 

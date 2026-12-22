@@ -59,6 +59,11 @@ def scan(monitors, max_depth=5, budget=0.155):
         return _walk(monitors, min(max_depth, 5), perf_counter() + budget)
 
 
+_TARGETS = {"ButtonControl", "EditControl", "DocumentControl", "MenuItemControl",
+            "TabItemControl", "ListItemControl", "HyperlinkControl", "ComboBoxControl",
+            "CheckBoxControl", "RadioButtonControl", "TreeItemControl", "SplitButtonControl"}
+
+
 def _walk(monitors, depth_limit, deadline):
     api = _AutomationClient.instance().IUIAutomation
     request = api.CreateCacheRequest()
@@ -68,31 +73,44 @@ def _walk(monitors, depth_limit, deadline):
     pending = deque()
     regions = []
     seen = set()
+    partial = False
+    app_target = False
+    # Deadlines govern starting provider calls. A completed cache is useful even
+    # when the provider itself took longer than the normal budget.
+    slow_deadline = deadline + 1.0
     tray = user32.FindWindowW("Shell_TrayWnd", None)
+    foreground_is_tray = foreground() == tray
+    if not foreground_is_tray:
+        try:
+            active = uiautomation.GetForegroundControl()
+            if active:
+                pending.append((active.Element, 0, True))
+        except (OSError, comtypes.COMError):
+            pass
     # Resolve the exact HWND first to avoid any implicit desktop-tree search.
     if tray:
         try:
             taskbar = uiautomation.Control(ClassName="Shell_TrayWnd",
                                            element=api.ElementFromHandle(tray))
-            pending.append((taskbar.Element, 0))
+            pending.append((taskbar.Element, 0, False))
         except (OSError, comtypes.COMError):
             pass
-    if foreground() != tray:
-        try:
-            active = uiautomation.GetForegroundControl()
-            if active:
-                pending.append((active.Element, 0))
-        except (OSError, comtypes.COMError):
-            pass
-    while pending and perf_counter() < deadline and len(regions) < 160:
-        parent, depth = pending.popleft()
+    first = True
+    while pending and len(regions) < 160:
+        parent, depth, in_app = pending.popleft()
         if depth >= depth_limit:
             continue
+        now = perf_counter()
+        if not first and (now >= slow_deadline or (now >= deadline and app_target and depth)):
+            return regions, True
+        first = False
         try:
             # TreeScope_Children only. Cache four properties in one provider call.
             children = parent.FindAllBuildCache(2, condition, request)
-            for index in range(children.Length):
-                if perf_counter() >= deadline or len(regions) >= 160:
+            count = children.Length
+            partial |= count > 256
+            for index in range(min(count, 256)):
+                if len(regions) >= 160:
                     return regions, True
                 child = children.GetElement(index)
                 bounds = child.CachedBoundingRectangle
@@ -115,16 +133,18 @@ def _walk(monitors, depth_limit, deadline):
                     "TextControl", "ImageControl", "ButtonControl", "SeparatorControl",
                     "CheckBoxControl", "RadioButtonControl", "ThumbControl", "ProgressBarControl"
                 }:
-                    pending.append((child, depth + 1))
+                    pending.append((child, depth + 1, in_app))
                 if not name and kind in {"PaneControl", "GroupControl", "CustomControl"}:
                     continue
+                if kind in _TARGETS and (in_app or foreground_is_tray):
+                    app_target = True
                 if box not in seen:
                     regions.append((box, name, kind))
                     seen.add(box)
         except (OSError, comtypes.COMError, ValueError):
             # A window or control may disappear during enumeration.
             continue
-    return regions, bool(pending)
+    return regions, partial or bool(pending)
 
 
 def mark(image, regions, origin):

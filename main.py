@@ -53,6 +53,7 @@ class Agent:
         self.mentor = ""
         self.history = []
         self.previous = None
+        self.unseen_edit = None
         self.cancel = threading.Event()
         self.active = threading.Event()
         self.active_before_pause = True
@@ -79,6 +80,7 @@ class Agent:
                     self.history.clear()
             # Never relate a user action in the popup to a previous prediction.
             self.previous = None
+            self.unseen_edit = None
             self.error = ""
             self.failures = 0
             self.cancel = threading.Event()
@@ -103,14 +105,20 @@ class Agent:
             rules, notes = self.memory.read(frame.app)
             old = self.previous
             change = frame.diff(old) if old else {}
+            if old and self.history and self.history[-1]["action"] == "type":
+                self.unseen_edit = (old.hwnd, old.app)
+            if self.unseen_edit and frame.hwnd == self.unseen_edit[0]:
+                self.unseen_edit = None
             context = {
                 "goal": self.goal or "Choose a learning goal and keep it in the status.",
                 "latest_mentor_message": self.mentor, "recent_steps": self.history[-7:],
                 "app": frame.app, "app_notes": notes, "current_marks": frame.elements,
                 "partial_scan": frame.partial, "previous_app": old.app if old else None,
                 "observed_changes": change, "last_error": self.error,
+                "typing_result_not_observed_in": self.unseen_edit[1] if self.unseen_edit else None,
             }
-        print(f"{frame.app} | {len(frame.elements)} marks | UIA {frame.elapsed_ms:.0f} ms")
+        mode = "" if frame.elements else " | keyboard navigation"
+        print(f"{frame.app} | {len(frame.elements)} marks | UIA {frame.elapsed_ms:.0f} ms{mode}")
         step = request(self.settings, frame, rules, context, token)
         self.check(token)
         if frame.hwnd != perception.foreground():
@@ -118,8 +126,14 @@ class Agent:
             return
         with self.lock:
             self.check(token)
+            if step["action"] == "done" and self.unseen_edit:
+                self.error = (f"Unable to verify typing in {self.unseen_edit[1]}. "
+                              "Focus changed. Check the text before resuming.")
+                print(self.error, flush=True)
+                self.controls.interrupt()
+                return
             # Require a new observation, a real change and the model's confirmation.
-            if (old and step["new_learning"] and self.history[-1]["action"] != "wait"
+            if (old and not self.unseen_edit and step["new_learning"] and self.history[-1]["action"] != "wait"
                     and (change["app_changed"] or change["added"] or change["removed"]
                          or change["changed_pixels_of_14400"] >= 30)):
                 self.memory.record(old.app, step["new_learning"])
@@ -144,7 +158,7 @@ class Agent:
                     if self.settings.get("exit_on_done"):
                         self.controls.events.put("COMPLETE")
                     else:
-                        print("Goal complete. Ctrl+Shift+Space for another task, F12 to exit.")
+                        print("Model reports done. Check the result. Ctrl+Shift+Space for another task, F12 to exit.")
                 else:
                     self.goal = ""
                     self.history.clear()

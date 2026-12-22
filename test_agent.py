@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from io import BytesIO
+from types import SimpleNamespace
 
 import main
 import brain
@@ -66,6 +67,56 @@ class AgentTests(unittest.TestCase):
                 patch("getpass.getpass", return_value=""):
             self.assertEqual(config.load_config(self.base), SETTINGS)
         self.assertEqual(config.load_config(self.base), SETTINGS)
+
+    def test_slow_cached_results_and_nested_targets(self):
+        # Reproduce a provider that consumes the 155 ms budget before returning
+        # its first, unnamed pane. Its child is the first useful foreground mark.
+        clock = [0.]
+        def node(kind, name, children=()):
+            def fetch(scope, condition, cache):
+                self.assertEqual(scope, 2)
+                clock[0] += .329
+                return SimpleNamespace(Length=len(children), GetElement=children.__getitem__)
+            return SimpleNamespace(
+                CachedBoundingRectangle=SimpleNamespace(left=1, top=5, right=45, bottom=16),
+                CachedIsOffscreen=False, CachedName=name, CachedControlType=kind,
+                FindAllBuildCache=fetch)
+        button = node(50000, "OK")
+        pane = node(50033, "", [button])
+        active = SimpleNamespace(Element=node(50032, "App", [pane]))
+        with patch("perception._AutomationClient"), patch("perception.foreground", return_value=9), \
+                patch("perception.user32") as win, patch("perception.perf_counter", side_effect=lambda:clock[0]), \
+                patch("perception.uiautomation.GetForegroundControl", return_value=active):
+            win.FindWindowW.return_value = 0
+            regions, _ = perception._walk([dict(left=0, top=0, width=100, height=90)], 5, .155)
+        self.assertEqual(regions, [((1, 5, 45, 16), "OK", "ButtonControl")])
+
+    def test_no_marks_or_stale_target(self):
+        empty = frame()
+        empty.elements.clear()
+        def response(step):
+            return BytesIO(json.dumps({"choices":[{"message":{"content":json.dumps(step)}}]}).encode())
+        key = dict(STEP, action="hotkey", keys=["win", "r"])
+        with patch("brain.urlopen", side_effect=[response(STEP), response(key)]) as post:
+            with self.assertRaisesRegex(ValueError, "Target absent"):
+                brain.decide(SETTINGS, empty, "", {}, self.agent.cancel)
+            self.assertIsNone(brain.decide(SETTINGS, empty, "", {}, self.agent.cancel)["element_id"])
+            self.assertIn("NO numbered controls", json.loads(post.call_args.args[0].data)["messages"][0]["content"])
+
+    def test_focus_changed_after_typing(self):
+        browser = frame(255, "browser")
+        browser.hwnd = 11
+        steps = [dict(STEP, action="type", text="Test", element_id=None),
+                 dict(STEP, action="done", element_id=None, new_learning="Unverified")]
+        with patch("perception.capture", side_effect=[frame(), browser]), \
+                patch("perception.foreground", side_effect=[9,9,11,11]), \
+                patch("main.request", side_effect=steps), patch("executor.execute") as act:
+            self.agent.step(self.agent.cancel)
+            self.agent.step(self.agent.cancel)
+        self.assertEqual(act.call_count, 1)
+        self.assertEqual(self.ctrl.events.get_nowait(), "OPEN_MENTOR")
+        self.assertIn("Unable to verify typing", self.agent.error)
+        self.assertEqual(self.memory.read("editor")[1], "")
 
     def test_memory(self):
         self.memory.teach("Remember the toolbar.")
